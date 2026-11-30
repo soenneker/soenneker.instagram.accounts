@@ -47,6 +47,6 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Instagram.OpenApiClientUtil" Version="11.0.111" />
-        <PackageReference Include="Soenneker.Instagram.OpenApiClient" Version="11.0.90" />
+        <PackageReference Include="Soenneker.Instagram.OpenApiClient" Version="11.0.91" />
     </ItemGroup>
 </Project>
