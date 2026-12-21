@@ -13,11 +13,20 @@ namespace Soenneker.Instagram.Accounts;
 
 public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil) : IInstagramAccountsUtil
 {
+    private static readonly InstagramPublishingOptions _defaultOptions = new();
+
     public async ValueTask<GetId200Response?> Get(string accountId, string? fields = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
         var client = await clientUtil.Get(cancellationToken).ConfigureAwait(false);
-        return await client[accountId].GetAsync(c => c.QueryParameters.Fields = fields, cancellationToken).ConfigureAwait(false);
+        var account = client[accountId];
+        if (fields is null)
+            return await account.GetAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        {
+            string selectedFields = fields;
+            return await account.GetAsync(c => c.QueryParameters.Fields = selectedFields, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async ValueTask<GetIdMedia200Response?> GetPosts(string accountId, int limit = 25, string? after = null, string? fields = null,
@@ -26,7 +35,11 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         var client = await clientUtil.Get(cancellationToken).ConfigureAwait(false);
-        return await client[accountId].Media.GetAsync(c =>
+        var media = client[accountId].Media;
+        if (limit == 25 && after is null && fields is null)
+            return await media.GetAsync(static c => c.QueryParameters.Limit = 25, cancellationToken).ConfigureAwait(false);
+
+        return await media.GetAsync(c =>
         {
             c.QueryParameters.Limit = limit;
             c.QueryParameters.After = after;
@@ -49,11 +62,15 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
         throw new NotSupportedException("Instagram does not support text-only posts. Supply at least one image URL or a video URL for a Reel.");
     }
 
-    public async ValueTask<string> PublishPhoto(string accountId, string imageUrl, string? caption = null, string? altText = null,
+    public ValueTask<string> PublishPhoto(string accountId, string imageUrl, string? caption = null, string? altText = null,
         InstagramPublishingOptions? options = null, CancellationToken cancellationToken = default)
+        => PublishSinglePhoto(accountId, imageUrl, nameof(imageUrl), caption, altText, options, cancellationToken);
+
+    private async ValueTask<string> PublishSinglePhoto(string accountId, string imageUrl, string parameterName, string? caption,
+        string? altText, InstagramPublishingOptions? options, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
-        ValidateUrl(imageUrl, nameof(imageUrl));
+        ValidateUrl(imageUrl, parameterName);
         options = ValidateOptions(options);
         cancellationToken.ThrowIfCancellationRequested();
         var client = await clientUtil.Get(cancellationToken).ConfigureAwait(false);
@@ -71,6 +88,11 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
         ArgumentNullException.ThrowIfNull(imageUrls);
         if (imageUrls.Count is < 1 or > 10)
             throw new ArgumentException("Supply between one and ten images.", nameof(imageUrls));
+        if (imageUrls.Count == 1)
+        {
+            return await PublishSinglePhoto(accountId, imageUrls[0], nameof(imageUrls), caption, null, options, cancellationToken).ConfigureAwait(false);
+        }
+
         var urls = new string[imageUrls.Count];
         for (int i = 0; i < urls.Length; i++)
         {
@@ -78,23 +100,21 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
             ValidateUrl(urls[i], nameof(imageUrls));
         }
         options = ValidateOptions(options);
-        if (urls.Length == 1)
-            return await PublishPhoto(accountId, urls[0], caption, options: options, cancellationToken: cancellationToken).ConfigureAwait(false);
 
         cancellationToken.ThrowIfCancellationRequested();
         var client = await clientUtil.Get(cancellationToken).ConfigureAwait(false);
-        var children = new string[urls.Length];
+        // Replace each validated URL with its container ID once submitted.
         for (int i = 0; i < urls.Length; i++)
         {
-            children[i] = await CreateContainer(client, accountId, new PostIdMediaXWwwFormUrlencodedRequest
+            urls[i] = await CreateContainer(client, accountId, new PostIdMediaXWwwFormUrlencodedRequest
             {
                 ImageUrl = urls[i], IsCarouselItem = true
             }, cancellationToken).ConfigureAwait(false);
-            await WaitForContainer(client, children[i], options, cancellationToken).ConfigureAwait(false);
+            await WaitForContainer(client, urls[i], options, cancellationToken).ConfigureAwait(false);
         }
         string id = await CreateContainer(client, accountId, new PostIdMediaXWwwFormUrlencodedRequest
         {
-            MediaType = "CAROUSEL", Children = string.Join(',', children), Caption = caption
+            MediaType = "CAROUSEL", Children = string.Join(',', urls), Caption = caption
         }, cancellationToken).ConfigureAwait(false);
         return await PublishReadyContainer(client, accountId, id, options, cancellationToken).ConfigureAwait(false);
     }
@@ -154,10 +174,11 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
         timeout.CancelAfter(options.ProcessingTimeout);
         try
         {
+            var container = client[containerId];
             while (true)
             {
                 timeout.Token.ThrowIfCancellationRequested();
-                var result = await client[containerId].GetAsync(c => c.QueryParameters.Fields = "status_code,status", timeout.Token).ConfigureAwait(false);
+                var result = await container.GetAsync(static c => c.QueryParameters.Fields = "status_code,status", timeout.Token).ConfigureAwait(false);
                 switch (result?.StatusCode)
                 {
                     case "FINISHED":
@@ -178,7 +199,7 @@ public sealed class InstagramAccountsUtil(IInstagramOpenApiClientUtil clientUtil
 
     private static InstagramPublishingOptions ValidateOptions(InstagramPublishingOptions? options)
     {
-        options ??= new InstagramPublishingOptions();
+        options ??= _defaultOptions;
         if (options.ProcessingTimeout <= TimeSpan.Zero || options.ProcessingTimeout.TotalMilliseconds > uint.MaxValue - 1)
             throw new ArgumentOutOfRangeException(nameof(options), "ProcessingTimeout must be positive and within the timer's supported range.");
         if (options.PollInterval <= TimeSpan.Zero || options.PollInterval > options.ProcessingTimeout)
